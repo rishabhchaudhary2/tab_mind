@@ -71,8 +71,43 @@ export type NewTabInput = {
 
 // ---------- Small helpers ----------
 
-function defaultWorkspaceColor(): WorkspaceColor {
-  return 'purple';
+const WORKSPACE_COLORS_KEY = 'tabmind_workspace_colors';
+
+const ALLOWED_COLORS: WorkspaceColor[] = [
+  'purple', 'blue', 'red', 'orange', 'yellow', 'green', 'cyan', 'pink',
+];
+
+async function loadWorkspaceColors(): Promise<Record<string, WorkspaceColor>> {
+  try {
+    if (typeof chrome !== 'undefined' && chrome.storage?.local) {
+      const result = await chrome.storage.local.get(WORKSPACE_COLORS_KEY);
+      return (result[WORKSPACE_COLORS_KEY] as Record<string, WorkspaceColor>) ?? {};
+    }
+    const raw = window.localStorage.getItem(WORKSPACE_COLORS_KEY);
+    return raw ? (JSON.parse(raw) as Record<string, WorkspaceColor>) : {};
+  } catch {
+    return {};
+  }
+}
+
+export async function saveWorkspaceColor(workspaceId: string, color: WorkspaceColor): Promise<void> {
+  try {
+    const colors = await loadWorkspaceColors();
+    colors[workspaceId] = color;
+    if (typeof chrome !== 'undefined' && chrome.storage?.local) {
+      await chrome.storage.local.set({ [WORKSPACE_COLORS_KEY]: colors });
+    } else {
+      window.localStorage.setItem(WORKSPACE_COLORS_KEY, JSON.stringify(colors));
+    }
+  } catch {
+    // Non-fatal: UI falls back to purple
+  }
+}
+
+function workspaceColorOrDefault(raw: string | undefined): WorkspaceColor {
+  return (ALLOWED_COLORS as string[]).includes(raw ?? '')
+    ? (raw as WorkspaceColor)
+    : 'purple';
 }
 
 function extractDomain(url: string): string {
@@ -84,21 +119,14 @@ function extractDomain(url: string): string {
 }
 
 function folderColorOrDefault(raw: string | null): FolderColor {
-  const allowed: FolderColor[] = [
-    'purple', 'blue', 'red', 'orange', 'yellow', 'green', 'cyan', 'pink',
-  ];
-  return (allowed as string[]).includes(raw ?? '')
+  return (ALLOWED_COLORS as string[]).includes(raw ?? '')
     ? (raw as FolderColor)
     : 'purple';
 }
 
-function tagColorFor(_domain: string): TagColor {
-  return 'purple';
-}
-
 // ---------- Row → view-model reshaping ----------
 
-function tabRowToModel(row: TabRow): Tab {
+function tabRowToModel(row: TabRow, folderColor: TagColor): Tab {
   const domain = extractDomain(row.url);
   return {
     id: row.id,
@@ -107,7 +135,7 @@ function tabRowToModel(row: TabRow): Tab {
     domain,
     favicon: row.favicon_url ?? undefined,
     sourceTag: domain,
-    sourceColor: tagColorFor(domain),
+    sourceColor: folderColor,
     folderId: row.folder_id,
     workspaceId: row.workspace_id,
     positionKey: row.position_key,
@@ -133,12 +161,19 @@ function assembleWorkspace(
   workspaceRow: WorkspaceRow,
   folderRows: FolderRow[],
   tabRows: TabRow[],
+  savedColor?: WorkspaceColor,
 ): Workspace {
+  const folderColorById = new Map<string, FolderColor>();
+  for (const row of folderRows) {
+    folderColorById.set(row.id, folderColorOrDefault(row.color));
+  }
+
   // Bucket tabs by folder_id so we can attach them in one pass.
   const tabsByFolder = new Map<string, Tab[]>();
   for (const row of tabRows) {
+    const folderColor = folderColorById.get(row.folder_id) ?? 'purple';
     const list = tabsByFolder.get(row.folder_id) ?? [];
-    list.push(tabRowToModel(row));
+    list.push(tabRowToModel(row, folderColor));
     tabsByFolder.set(row.folder_id, list);
   }
 
@@ -187,7 +222,7 @@ function assembleWorkspace(
   return {
     id: workspaceRow.id,
     name: workspaceRow.name,
-    color: defaultWorkspaceColor(),
+    color: workspaceColorOrDefault(savedColor),
     folderCount: foldersById.size,
     tabCount: countTabsRecursive(rootFolders),
     folders: rootFolders,
@@ -229,10 +264,12 @@ export async function fetchWorkspaceById(
   if (foldersResp.error) throw foldersResp.error;
   if (tabsResp.error) throw tabsResp.error;
 
+  const savedColors = await loadWorkspaceColors();
   return assembleWorkspace(
     workspaceResp.data as WorkspaceRow,
     (foldersResp.data ?? []) as FolderRow[],
     (tabsResp.data ?? []) as TabRow[],
+    savedColors[workspaceId],
   );
 }
 
@@ -283,11 +320,13 @@ export async function fetchWorkspaces(_user: User): Promise<Workspace[]> {
     tabsByWorkspace.set(row.workspace_id, list);
   }
 
+  const savedColors = await loadWorkspaceColors();
   return workspaceRows.map((w) =>
     assembleWorkspace(
       w,
       foldersByWorkspace.get(w.id) ?? [],
       tabsByWorkspace.get(w.id) ?? [],
+      savedColors[w.id],
     ),
   );
 }
@@ -298,23 +337,9 @@ export async function fetchWorkspaces(_user: User): Promise<Workspace[]> {
 export async function createWorkspaceRow(
   user: User,
   name: string,
-  _color: WorkspaceColor,
+  color: WorkspaceColor,
 ): Promise<string> {
   const supabase = getSupabaseClient();
-
-  console.log("User passed into function:", user);
-
-const {
-  data: { user: authUser },
-} = await supabase.auth.getUser();
-
-console.log("Supabase auth user:", authUser);
-
-const {
-  data: { session },
-} = await supabase.auth.getSession();
-
-console.log("Session:", session);
 
   const { data, error } = await supabase
     .from('workspaces')
@@ -327,7 +352,8 @@ console.log("Session:", session);
     .single();
 
   if (error) throw error;
-  return data.id;
+  await saveWorkspaceColor(data.id as string, workspaceColorOrDefault(color));
+  return data.id as string;
 }
 
 export async function renameWorkspaceRow(
@@ -526,23 +552,120 @@ export async function deleteTabRow(
   }
 }
 
-// ---------- Bulk-replace / clustering — still stubbed ----------
-//
-// These do bulk delete-then-insert. Doing that without transactions
-// or sync.ts is fragile (partial failure leaves the workspace in a
-// broken state). Build these after sync.ts lands so we can batch
-// mutations properly and roll back on error.
+// ---------- Bulk-replace / clustering commit ----------
 
-export async function replaceWorkspaceFoldersAndTabs(
-  _user: User,
-  _workspaceId: string,
-  _folders: Folder[],
+/**
+ * Commit a clustered folder tree to Supabase:
+ * 1. Find any tabs added to this workspace since `snapshotTabIds` was captured.
+ * 2. Soft-delete existing folders and tabs in this workspace.
+ * 3. Recursively insert the new folder hierarchy and its tabs.
+ * 4. Put any concurrently added tabs into an "Unsorted" root folder so nothing is lost.
+ */
+export async function commitClusterTree(
+  user: User,
+  workspaceId: string,
+  tree: Folder[],
+  snapshotTabIds: Set<string>,
 ): Promise<void> {
-  throw new Error(
-    '[store.ts] replaceWorkspaceFoldersAndTabs is disabled — clustering ' +
-    'will be rebuilt on top of sync.ts. Use saveCurrentTabsAsWorkspace or ' +
-    'create folders/tabs individually for now.',
-  );
+  const supabase = getSupabaseClient();
+
+  const { data: liveTabRows, error: fetchErr } = await supabase
+    .from('folder_tabs')
+    .select('id, title, url, favicon_url')
+    .eq('workspace_id', workspaceId)
+    .eq('is_deleted', false);
+
+  if (fetchErr) throw fetchErr;
+
+  const unsortedTabs: NewTabInput[] = (liveTabRows ?? [])
+    .filter((row) => !snapshotTabIds.has(row.id as string))
+    .map((row) => ({
+      title: (row.title as string) || 'Untitled',
+      url: row.url as string,
+      favicon: (row.favicon_url as string | null) ?? undefined,
+    }));
+
+  const { error: deleteTabsErr } = await supabase
+    .from('folder_tabs')
+    .update({ is_deleted: true, updated_by: user.id })
+    .eq('workspace_id', workspaceId)
+    .eq('is_deleted', false);
+
+  if (deleteTabsErr) throw deleteTabsErr;
+
+  const { error: deleteFoldersErr } = await supabase
+    .from('custom_folders')
+    .update({ is_deleted: true, updated_by: user.id })
+    .eq('workspace_id', workspaceId)
+    .eq('is_deleted', false);
+
+  if (deleteFoldersErr) throw deleteFoldersErr;
+
+  const insertLevel = async (
+    nodes: Folder[],
+    parentFolderId: string | null,
+  ): Promise<string | null> => {
+    let lastFolderKey: string | null = null;
+
+    for (const node of nodes) {
+      const created = await createFolderRow(
+        user,
+        workspaceId,
+        node.name,
+        node.color,
+        lastFolderKey,
+        parentFolderId,
+      );
+      lastFolderKey = created.positionKey;
+
+      let lastTabKey: string | null = null;
+      for (const tab of node.tabs) {
+        const createdTab = await createTabRow(
+          user,
+          workspaceId,
+          created.id,
+          {
+            title: tab.title,
+            url: tab.url,
+            favicon: tab.favicon,
+          },
+          lastTabKey,
+        );
+        lastTabKey = createdTab.positionKey;
+      }
+
+      if (node.children.length > 0) {
+        await insertLevel(node.children, created.id);
+      }
+    }
+
+    return lastFolderKey;
+  };
+
+  const lastRootFolderKey = await insertLevel(tree, null);
+
+  if (unsortedTabs.length > 0) {
+    const unsortedFolder = await createFolderRow(
+      user,
+      workspaceId,
+      'Unsorted',
+      'orange',
+      lastRootFolderKey,
+      null,
+    );
+
+    let lastTabKey: string | null = null;
+    for (const tab of unsortedTabs) {
+      const createdTab = await createTabRow(
+        user,
+        workspaceId,
+        unsortedFolder.id,
+        tab,
+        lastTabKey,
+      );
+      lastTabKey = createdTab.positionKey;
+    }
+  }
 }
 
 /**

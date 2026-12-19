@@ -28,9 +28,15 @@ export function tabListeners() {
         console.log("Tab Removed:", tabId);
     });
     
-    chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+    chrome.tabs.onUpdated.addListener((_tabId, changeInfo) => {
+        if (
+            changeInfo.status === "complete" ||
+            changeInfo.pinned === false ||
+            changeInfo.audible === false
+        ) {
+            void enforceRam();
+        }
         updateFolders();
-        console.log("Tab Updated:", tabId, changeInfo);
     });
     
     chrome.tabs.onMoved.addListener((tabId, moveInfo) => {

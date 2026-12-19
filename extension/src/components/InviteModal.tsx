@@ -11,7 +11,7 @@ interface InviteModalProps {
 }
 
 export function InviteModal({ isOpen, onClose, workspaceId, workspaceName }: InviteModalProps) {
-  const [inviteUrl, setInviteUrl] = useState<string | null>(null);
+  const [inviteCode, setInviteCode] = useState<string | null>(null);
   const [generating, setGenerating] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
@@ -22,10 +22,7 @@ export function InviteModal({ isOpen, onClose, workspaceId, workspaceName }: Inv
     setError(null);
     try {
       const { code } = await createInvite(workspaceId, role);
-      // Build a URL the invitee can paste back into the extension. We use
-      // the extension's own URL scheme; the AppProvider watches for a
-      // ?invite=<code> query string and auto-accepts.
-      setInviteUrl(code);
+      setInviteCode(code);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed to create invite');
     } finally {
@@ -34,14 +31,14 @@ export function InviteModal({ isOpen, onClose, workspaceId, workspaceName }: Inv
   };
 
   const handleCopy = async () => {
-    if (!inviteUrl) return;
-    await navigator.clipboard.writeText(inviteUrl);
+    if (!inviteCode) return;
+    await navigator.clipboard.writeText(inviteCode);
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
   };
 
   const handleClose = () => {
-    setInviteUrl(null);
+    setInviteCode(null);
     setError(null);
     setCopied(false);
     onClose();
@@ -49,10 +46,10 @@ export function InviteModal({ isOpen, onClose, workspaceId, workspaceName }: Inv
 
   return (
     <Modal isOpen={isOpen} onClose={handleClose} title={`Invite to "${workspaceName}"`}>
-      {!inviteUrl ? (
+      {!inviteCode ? (
         <>
           <p className="text-sm text-gray-400 mb-4">
-            Generate a shareable link. Anyone with the link can join this workspace at the role you choose. The link expires in 7 days.
+            Generate a shareable invite code. Anyone with the code can join this workspace at the role you choose. The code expires in 7 days.
           </p>
 
           <div className="mb-6">
@@ -102,17 +99,19 @@ export function InviteModal({ isOpen, onClose, workspaceId, workspaceName }: Inv
       ) : (
         <>
           <p className="text-sm text-gray-400 mb-4">
-            Share this code with the person you want to invite. Anyone who opens it while signed in will join as a <span className="text-gray-200 font-medium">{role}</span>.
+            Share this code with the person you want to invite. They can enter it under{' '}
+            <span className="text-gray-200 font-medium">Quick Actions → Join Workspace</span> to join as a{' '}
+            <span className="text-gray-200 font-medium">{role}</span>.
           </p>
 
           <div className="mb-6">
-            <label className="block text-sm font-medium text-gray-300 mb-2">Invite Link</label>
+            <label className="block text-sm font-medium text-gray-300 mb-2">Invite Code</label>
             <div className="flex gap-2">
               <input
                 type="text"
-                value={inviteUrl}
+                value={inviteCode}
                 readOnly
-                className="flex-1 h-10 bg-dark-elevated border border-dark-border rounded-lg px-3 text-sm text-gray-200 focus:outline-none"
+                className="flex-1 h-10 bg-dark-elevated border border-dark-border rounded-lg px-3 text-sm text-gray-200 font-mono focus:outline-none"
               />
               <button
                 onClick={handleCopy}

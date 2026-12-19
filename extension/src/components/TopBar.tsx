@@ -1,8 +1,21 @@
-import { Expand, Filter, MoreHorizontal, RefreshCw, Search, Settings } from 'lucide-react';
+import { useEffect, useRef } from 'react';
+import { Expand, RefreshCw, Search } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 
 export function TopBar() {
   const { searchQuery, setSearchQuery, refreshLiveTabs } = useApp();
+  const searchInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, []);
 
   const openFullscreen = () => {
     if (typeof chrome !== 'undefined' && chrome.runtime?.getURL && chrome.tabs?.create) {
@@ -14,11 +27,12 @@ export function TopBar() {
   };
 
   return (
-    <header className="h-14 bg-dark-card border-b border-dark-border flex items-center justify-between px-6">
+    <header className="h-14 bg-dark-card border-b border-dark-border flex items-center justify-between px-6 flex-shrink-0">
       <div className="flex-1 flex justify-center">
         <div className="relative w-96 max-w-full">
           <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-500" />
           <input
+            ref={searchInputRef}
             type="text"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
@@ -26,7 +40,7 @@ export function TopBar() {
             className="w-full h-9 bg-dark-elevated border border-dark-border rounded-lg pl-10 pr-16 text-sm text-gray-300 placeholder-gray-500 focus:outline-none focus:border-primary transition-colors"
           />
           <span className="absolute right-3 top-1/2 -translate-y-1/2 text-xs text-gray-500 bg-dark-hover px-2 py-0.5 rounded">
-            Ctrl+K
+            ⌘K
           </span>
         </div>
       </div>
@@ -45,17 +59,7 @@ export function TopBar() {
         >
           <RefreshCw className="w-4 h-4" />
         </button>
-        <button className="p-2 hover:bg-dark-hover rounded-lg transition-colors text-gray-400 hover:text-gray-200">
-          <Filter className="w-4 h-4" />
-        </button>
-        <button className="p-2 hover:bg-dark-hover rounded-lg transition-colors text-gray-400 hover:text-gray-200">
-          <Settings className="w-4 h-4" />
-        </button>
-        <button className="p-2 hover:bg-dark-hover rounded-lg transition-colors text-gray-400 hover:text-gray-200">
-          <MoreHorizontal className="w-4 h-4" />
-        </button>
       </div>
     </header>
   );
 }
-

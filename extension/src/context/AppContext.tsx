@@ -4,6 +4,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from 'react';
@@ -11,16 +12,18 @@ import type { User } from '@supabase/supabase-js';
 import type { Folder, LiveTab, Tab, Workspace } from '../types';
 import { getSupabaseClient, isSupabaseConfigured } from '../services/supabase/client';
 import {
+  commitClusterTree,
   createFolderRow,
   createTabRow,
   createWorkspaceRow,
   deleteFolderRow,
   deleteTabRow,
   deleteWorkspaceRow,
+  fetchMyRoles,
   fetchWorkspaces,
   renameFolderRow,
   renameWorkspaceRow,
-  fetchMyRoles,
+  saveWorkspaceColor,
 } from '../services/supabase/store';
 import {
   joinWorkspace,
@@ -29,12 +32,28 @@ import {
   onTabChange,
   setCurrentUser,
 } from '../services/realtime';
-
-
+import {
+  apiTreeToFolders,
+  collectAllTabs,
+  countFoldersInTree,
+  countTabsInTree,
+  fetchClusterJobStatus,
+  startClusteringRequest,
+} from '../services/clustering';
 
 // Shape UI callers pass when adding a tab — only the fields they know.
 // The store fills in workspace_id, folder_id, position_key, version.
 type NewTabInput = Pick<Tab, 'title' | 'url' | 'favicon'>;
+
+export type ClusteringStatus =
+  | 'idle'
+  | 'clustering'
+  | 'refining'
+  | 'refined-ready'
+  | 'preview'
+  | 'saving';
+
+export type ClusterPreviewMode = 'fast' | 'refined';
 
 interface AppContextType {
   workspaces: Workspace[];
@@ -53,6 +72,7 @@ interface AppContextType {
   createWorkspace: (name: string, color: string) => void;
   deleteWorkspace: (workspaceId: string) => void;
   renameWorkspace: (workspaceId: string, newName: string) => void;
+  changeWorkspaceColor: (workspaceId: string, color: Workspace['color']) => void;
   createFolder: (workspaceId: string, name: string, color: string) => void;
   deleteFolder: (workspaceId: string, folderId: string) => void;
   renameFolder: (workspaceId: string, folderId: string, newName: string) => void;
@@ -61,9 +81,6 @@ interface AppContextType {
   openAllTabs: (folder: Folder) => void;
   setSearchQuery: (query: string) => void;
   moveFolderTabs: (sourceFolder: Folder, targetFolderId: string, targetWorkspaceId: string) => void;
-  clusterTabsByDomain: (workspaceId: string) => void;
-  clusterTabsByTag: (workspaceId: string) => void;
-  clusterTabsSmart: (workspaceId: string) => void;
   /** Save current live browser tabs as a named Supabase workspace */
   saveCurrentTabsAsWorkspace: (name: string, color: string) => Promise<void>;
   /** Manually refresh live tabs from the background */
@@ -71,11 +88,23 @@ interface AppContextType {
   signIn: (email: string, password: string) => Promise<void>;
   signUp: (email: string, password: string) => Promise<void>;
   signOut: () => Promise<void>;
-  refreshWorkspaces: () => Promise<void>;
+  refreshWorkspaces: (selectWorkspaceId?: string) => Promise<void>;
 
   myRoles: Record<string, 'owner' | 'editor' | 'viewer'>;
   currentRole: 'owner' | 'editor' | 'viewer' | null;
   canEdit: boolean;
+
+  // Clustering preview flow (Part D)
+  clusteringStatus: ClusteringStatus;
+  clusterPreviewMode: ClusterPreviewMode;
+  clusterError: string | null;
+  isClusterPreview: boolean;
+  startCluster: (workspaceId: string) => Promise<void>;
+  swapToRefined: () => void;
+  swapToFast: () => void;
+  commitCluster: () => Promise<void>;
+  dismissCluster: () => void;
+  clearClusterError: () => void;
 }
 
 const AppContext = createContext<AppContextType | null>(null);
@@ -91,8 +120,11 @@ const folderColorOptions: Folder['color'][] = [
   'pink',
 ];
 
-// nested folders functions 
-// Walk the tree recursively, returning the folder with the given id, or null.
+const CLUSTER_POLL_INTERVAL_MS = 3000;
+const CLUSTER_POLL_MAX_ATTEMPTS = 40; // 40 * 3s = 2 minutes
+
+// ─── Nested folder tree helpers ──────────────────────────────────────────────
+
 function findFolderInTree(folders: Folder[], id: string): Folder | null {
   for (const f of folders) {
     if (f.id === id) return f;
@@ -102,8 +134,16 @@ function findFolderInTree(folders: Folder[], id: string): Folder | null {
   return null;
 }
 
-// Return a new tree with `updater` applied to any folder matching `predicate`.
-// If `predicate` never matches, returns an equivalent tree (safe to no-op).
+function findTabInTree(folders: Folder[], tabId: string): Tab | null {
+  for (const f of folders) {
+    const tab = f.tabs.find((t) => t.id === tabId);
+    if (tab) return tab;
+    const nested = findTabInTree(f.children, tabId);
+    if (nested) return nested;
+  }
+  return null;
+}
+
 function updateFolderInTree(
   folders: Folder[],
   predicate: (f: Folder) => boolean,
@@ -112,26 +152,21 @@ function updateFolderInTree(
   return folders.map((f) => {
     if (predicate(f)) {
       const updated = updater(f);
-      // Also recurse into children in case updater didn't touch them.
       return { ...updated, children: updateFolderInTree(updated.children, predicate, updater) };
     }
     return { ...f, children: updateFolderInTree(f.children, predicate, updater) };
   });
 }
 
-// Remove any folder matching `predicate` from the tree (cascades to their children implicitly).
 function removeFolderFromTree(folders: Folder[], predicate: (f: Folder) => boolean): Folder[] {
   const kept: Folder[] = [];
   for (const f of folders) {
-    if (predicate(f)) continue;  // drop this folder (and its whole subtree)
+    if (predicate(f)) continue;
     kept.push({ ...f, children: removeFolderFromTree(f.children, predicate) });
   }
   return kept;
 }
 
-// Insert a folder at the right place in the tree, based on its parentFolderId.
-// If parentFolderId is null, adds to root. Otherwise finds the parent and appends
-// to its children. Sorted afterward by positionKey.
 function insertFolderIntoTree(folders: Folder[], toInsert: Folder): Folder[] {
   if (toInsert.parentFolderId === null) {
     const others = folders.filter((f) => f.id !== toInsert.id);
@@ -142,16 +177,16 @@ function insertFolderIntoTree(folders: Folder[], toInsert: Folder): Folder[] {
   return folders.map((f) => {
     if (f.id === toInsert.parentFolderId) {
       const others = f.children.filter((c) => c.id !== toInsert.id);
-      const children = [...others, toInsert].sort((a, b) => a.positionKey.localeCompare(b.positionKey));
+      const children = [...others, toInsert].sort((a, b) =>
+        a.positionKey.localeCompare(b.positionKey),
+      );
       return { ...f, children };
     }
     return { ...f, children: insertFolderIntoTree(f.children, toInsert) };
   });
 }
 
-
 export function AppProvider({ children }: { children: ReactNode }) {
-
   const [myRoles, setMyRoles] = useState<Record<string, 'owner' | 'editor' | 'viewer'>>({});
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
   const [activeWorkspace, setActiveWorkspace] = useState<Workspace | null>(null);
@@ -164,6 +199,18 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [liveGroupedTabs, setLiveGroupedTabs] = useState<Record<string, LiveTab[]>>({});
   const [liveTabsLoading, setLiveTabsLoading] = useState(false);
 
+  // Clustering preview state (local-only until user clicks Save)
+  const [clusteringStatus, setClusteringStatus] = useState<ClusteringStatus>('idle');
+  const [clusterPreviewMode, setClusterPreviewMode] = useState<ClusterPreviewMode>('fast');
+  const [clusterError, setClusterError] = useState<string | null>(null);
+  const [clusterJobId, setClusterJobId] = useState<string | null>(null);
+  const [pendingClusterWorkspaceId, setPendingClusterWorkspaceId] = useState<string | null>(null);
+  const [fastClusterFolders, setFastClusterFolders] = useState<Folder[] | null>(null);
+  const [refinedClusterFolders, setRefinedClusterFolders] = useState<Folder[] | null>(null);
+
+  const clusterSnapshotTabIdsRef = useRef<Set<string>>(new Set());
+  const clusterOriginalTabsRef = useRef<Tab[]>([]);
+
   const client = useMemo(() => {
     if (!isSupabaseConfigured) return null;
     try {
@@ -173,170 +220,168 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
-const refreshWorkspaces = useCallback(async () => {
-  if (!client || !user) {
-    setWorkspaces([]);
-    setActiveWorkspace(null);
-    setActiveFolder(null);
-    setMyRoles({});
-    return;
-  }
+  const refreshWorkspaces = useCallback(async (selectWorkspaceId?: string) => {
+    if (!client || !user) {
+      setWorkspaces([]);
+      setActiveWorkspace(null);
+      setActiveFolder(null);
+      setMyRoles({});
+      return;
+    }
 
-  setDataLoading(true);
-  try {
-    const [nextWorkspaces, roles] = await Promise.all([
-      fetchWorkspaces(user),
-      fetchMyRoles(),
-    ]);
-    setWorkspaces(nextWorkspaces);
-    setMyRoles(roles);
+    setDataLoading(true);
+    try {
+      const [nextWorkspaces, roles] = await Promise.all([
+        fetchWorkspaces(user),
+        fetchMyRoles(),
+      ]);
+      setWorkspaces(nextWorkspaces);
+      setMyRoles(roles);
 
-    setActiveWorkspace((prev) => {
-      if (!prev) return nextWorkspaces[0] ?? null;
-      return nextWorkspaces.find((w) => w.id === prev.id) ?? (nextWorkspaces[0] ?? null);
+      setActiveWorkspace((prev) => {
+        if (selectWorkspaceId) {
+          return nextWorkspaces.find((w) => w.id === selectWorkspaceId) ?? prev ?? null;
+        }
+        if (!prev) return nextWorkspaces[0] ?? null;
+        return nextWorkspaces.find((w) => w.id === prev.id) ?? (nextWorkspaces[0] ?? null);
+      });
+
+      setActiveFolder((prev) => {
+        if (!prev) return null;
+        for (const ws of nextWorkspaces) {
+          const found = findFolderInTree(ws.folders, prev.id);
+          if (found) return found;
+        }
+        return null;
+      });
+    } catch (error) {
+      console.error(error);
+      setAuthError(error instanceof Error ? error.message : 'Failed to load workspace data');
+    } finally {
+      setDataLoading(false);
+    }
+  }, [client, user]);
+
+  // ─── Realtime subscription for the active workspace ──────────────────────────
+
+  const activeWorkspaceId = activeWorkspace?.id ?? null;
+
+  useEffect(() => {
+    if (!activeWorkspaceId) {
+      leaveWorkspace();
+      return;
+    }
+
+    joinWorkspace(activeWorkspaceId);
+
+    const unsubFolder = onFolderChange((change) => {
+      if (change.isOwnWrite) return;
+
+      setWorkspaces((prev) =>
+        prev.map((ws) => {
+          if (ws.id !== change.row.workspace_id) return ws;
+
+          if (change.eventType === 'DELETE' || change.row.is_deleted) {
+            const folders = removeFolderFromTree(ws.folders, (f) => f.id === change.row.id);
+            return { ...ws, folders };
+          }
+
+          const existing = findFolderInTree(ws.folders, change.row.id);
+
+          const nextFolder: Folder = {
+            id: change.row.id,
+            name: change.row.name,
+            color: (change.row.color ?? 'purple') as Folder['color'],
+            tabCount: existing?.tabCount ?? 0,
+            tabs: existing?.tabs ?? [],
+            workspaceId: change.row.workspace_id,
+            positionKey: change.row.position_key,
+            version: change.row.version,
+            parentFolderId:
+              (change.row as { parent_folder_id?: string | null }).parent_folder_id ?? null,
+            children: existing?.children ?? [],
+          };
+
+          if (existing && existing.parentFolderId === nextFolder.parentFolderId) {
+            const folders = updateFolderInTree(
+              ws.folders,
+              (f) => f.id === change.row.id,
+              () => nextFolder,
+            );
+            return { ...ws, folders };
+          }
+
+          const withoutOld = removeFolderFromTree(ws.folders, (f) => f.id === change.row.id);
+          const folders = insertFolderIntoTree(withoutOld, nextFolder);
+          return { ...ws, folders };
+        }),
+      );
     });
 
-    setActiveFolder((prev) => {
-      if (!prev) return null;
-      for (const ws of nextWorkspaces) {
-        const found = ws.folders.find((f) => f.id === prev.id);
-        if (found) return found;
-      }
-      return null;
+    const unsubTab = onTabChange((change) => {
+      if (change.isOwnWrite) return;
+
+      setWorkspaces((prev) =>
+        prev.map((ws) => {
+          if (ws.id !== change.row.workspace_id) return ws;
+
+          const applyToFolder = (f: Folder): Folder => {
+            if (f.id !== change.row.folder_id) {
+              return { ...f, children: f.children.map(applyToFolder) };
+            }
+
+            if (change.eventType === 'DELETE' || change.row.is_deleted) {
+              const tabs = f.tabs.filter((t) => t.id !== change.row.id);
+              return { ...f, tabs, tabCount: tabs.length };
+            }
+
+            const domain = (() => {
+              try {
+                return new URL(change.row.url).hostname.replace(/^www\./, '');
+              } catch {
+                return 'unknown';
+              }
+            })();
+
+            const nextTab: Tab = {
+              id: change.row.id,
+              title: change.row.title,
+              url: change.row.url,
+              domain,
+              favicon: change.row.favicon_url ?? undefined,
+              sourceTag: domain,
+              sourceColor: f.color,
+              folderId: change.row.folder_id,
+              workspaceId: change.row.workspace_id,
+              positionKey: change.row.position_key,
+              version: change.row.version,
+            };
+
+            const others = f.tabs.filter((t) => t.id !== change.row.id);
+            const tabs = [...others, nextTab].sort((a, b) =>
+              a.positionKey.localeCompare(b.positionKey),
+            );
+            return { ...f, tabs, tabCount: tabs.length };
+          };
+
+          return { ...ws, folders: ws.folders.map(applyToFolder) };
+        }),
+      );
+
+      setActiveFolder((prev) => {
+        if (!prev || prev.id !== change.row.folder_id) return prev;
+        return { ...prev };
+      });
     });
-  } catch (error) {
-    console.error(error);
-    setAuthError(error instanceof Error ? error.message : 'Failed to load workspace data');
-  } finally {
-    setDataLoading(false);
-  }
-}, [client, user]);
 
-  // Auto-accept invite when the extension is opened with a ?invite=<code>
-// query string. We watch for `user` because the accept requires auth.
+    return () => {
+      unsubFolder();
+      unsubTab();
+      leaveWorkspace();
+    };
+  }, [activeWorkspaceId]);
 
-
-
-
-
-  // Subscribe to realtime updates for the currently active workspace.
-// Log-only for now — we're just verifying events arrive.
-useEffect(() => {
-  if (!activeWorkspace) {
-    leaveWorkspace();
-    return;
-  }
-
-  joinWorkspace(activeWorkspace.id);
-
-const unsubFolder = onFolderChange((change) => {
-  if (change.isOwnWrite) return;
-
-  setWorkspaces((prev) =>
-    prev.map((ws) => {
-      if (ws.id !== change.row.workspace_id) return ws;
-
-      // DELETE or soft-delete: remove from tree entirely.
-      if (change.eventType === 'DELETE' || change.row.is_deleted) {
-        const folders = removeFolderFromTree(ws.folders, (f) => f.id === change.row.id);
-        return { ...ws, folders };
-      }
-
-      const existing = findFolderInTree(ws.folders, change.row.id);
-
-      // Build the folder object from the incoming row, preserving children/tabs
-      // if we already had them (they aren't in this event).
-      const nextFolder: Folder = {
-        id: change.row.id,
-        name: change.row.name,
-        color: (change.row.color ?? 'purple') as Folder['color'],
-        tabCount: existing?.tabCount ?? 0,
-        tabs: existing?.tabs ?? [],
-        workspaceId: change.row.workspace_id,
-        positionKey: change.row.position_key,
-        version: change.row.version,
-        parentFolderId: (change.row as { parent_folder_id?: string | null }).parent_folder_id ?? null,
-        children: existing?.children ?? [],
-      };
-
-      if (existing && existing.parentFolderId === nextFolder.parentFolderId) {
-        // In-place update: parent didn't change, just patch the fields.
-        const folders = updateFolderInTree(
-          ws.folders,
-          (f) => f.id === change.row.id,
-          () => nextFolder,
-        );
-        return { ...ws, folders };
-      }
-
-      // Either brand-new folder (INSERT) or a folder that moved to a different parent.
-      // Remove it from wherever it was, then insert at the right place.
-      const withoutOld = removeFolderFromTree(ws.folders, (f) => f.id === change.row.id);
-      const folders = insertFolderIntoTree(withoutOld, nextFolder);
-      return { ...ws, folders };
-    }),
-  );
-});
-
-const unsubTab = onTabChange((change) => {
-  if (change.isOwnWrite) return;
-
-  setWorkspaces((prev) =>
-    prev.map((ws) => {
-      if (ws.id !== change.row.workspace_id) return ws;
-
-      const applyToFolder = (f: Folder): Folder => {
-        if (f.id !== change.row.folder_id) {
-          return { ...f, children: f.children.map(applyToFolder) };
-        }
-
-        if (change.eventType === 'DELETE' || change.row.is_deleted) {
-          const tabs = f.tabs.filter((t) => t.id !== change.row.id);
-          return { ...f, tabs, tabCount: tabs.length };
-        }
-
-        const nextTab: Tab = {
-          id: change.row.id,
-          title: change.row.title,
-          url: change.row.url,
-          domain: (() => {
-            try { return new URL(change.row.url).hostname.replace(/^www\./, ''); }
-            catch { return 'unknown'; }
-          })(),
-          favicon: change.row.favicon_url ?? undefined,
-          sourceTag: 'purple',
-          sourceColor: 'purple',
-          folderId: change.row.folder_id,
-          workspaceId: change.row.workspace_id,
-          positionKey: change.row.position_key,
-          version: change.row.version,
-        };
-
-        const others = f.tabs.filter((t) => t.id !== change.row.id);
-        const tabs = [...others, nextTab].sort((a, b) =>
-          a.positionKey.localeCompare(b.positionKey),
-        );
-        return { ...f, tabs, tabCount: tabs.length };
-      };
-
-      return { ...ws, folders: ws.folders.map(applyToFolder) };
-    }),
-  );
-
-  setActiveFolder((prev) => {
-    if (!prev || prev.id !== change.row.folder_id) return prev;
-    return { ...prev };  // force TabList re-render
-  });
-});
-
-  return () => {
-    unsubFolder();
-    unsubTab();
-    leaveWorkspace();
-  };
-}, [activeWorkspace]);
-
-
+  // ─── Auth lifecycle ──────────────────────────────────────────────────────────
 
   useEffect(() => {
     if (!client) {
@@ -366,8 +411,7 @@ const unsubTab = onTabChange((change) => {
     } = client.auth.onAuthStateChange((_event, session) => {
       setUser(session?.user ?? null);
       setAuthError(null);
-      // ADD THIS LINE:
-  if (session?.user) setCurrentUser(session.user.id);
+      if (session?.user) setCurrentUser(session.user.id);
     });
 
     return () => {
@@ -428,12 +472,192 @@ const unsubTab = onTabChange((change) => {
     };
   }, []);
 
-  // ─── Selection ────────────────────────────────────────────────────────────────
+  // ─── Clustering preview & polling (Part D) ───────────────────────────────────
 
-  const selectWorkspace = useCallback((workspace: Workspace | null) => {
-    setActiveWorkspace(workspace);
-    setActiveFolder(null);
+  const resetClusterState = useCallback(() => {
+    setClusteringStatus('idle');
+    setClusterPreviewMode('fast');
+    setClusterJobId(null);
+    setPendingClusterWorkspaceId(null);
+    setFastClusterFolders(null);
+    setRefinedClusterFolders(null);
+    clusterSnapshotTabIdsRef.current = new Set();
+    clusterOriginalTabsRef.current = [];
   }, []);
+
+  const dismissCluster = useCallback(() => {
+    resetClusterState();
+    setClusterError(null);
+    setActiveFolder(null);
+  }, [resetClusterState]);
+
+  const clearClusterError = useCallback(() => {
+    setClusterError(null);
+  }, []);
+
+  const startCluster = useCallback(
+    async (workspaceId: string) => {
+      const target = workspaces.find((w) => w.id === workspaceId);
+      if (!target) return;
+
+      const allTabs = collectAllTabs(target.folders);
+      if (allTabs.length === 0) {
+        setClusterError('This workspace has no saved tabs to cluster yet.');
+        return;
+      }
+
+      setClusterError(null);
+      setClusteringStatus('clustering');
+      setClusterPreviewMode('fast');
+      setPendingClusterWorkspaceId(workspaceId);
+      setFastClusterFolders(null);
+      setRefinedClusterFolders(null);
+      setClusterJobId(null);
+      setActiveFolder(null);
+
+      clusterSnapshotTabIdsRef.current = new Set(allTabs.map((t) => t.id));
+      clusterOriginalTabsRef.current = allTabs;
+
+      try {
+        const { jobId, fastTree } = await startClusteringRequest(allTabs);
+        const fastFolders = apiTreeToFolders(fastTree, workspaceId, allTabs);
+
+        setFastClusterFolders(fastFolders);
+        setClusterJobId(jobId);
+        setClusteringStatus(jobId ? 'refining' : 'preview');
+      } catch (error) {
+        console.error('[clustering] startCluster failed:', error);
+        resetClusterState();
+        setClusterError(
+          error instanceof Error
+            ? error.message
+            : 'Could not reach the clustering server. Is FastAPI running?',
+        );
+      }
+    },
+    [resetClusterState, workspaces],
+  );
+
+  // Poll GET /job/{jobId} every 3s while Stage 9 Gemini refinement runs.
+  useEffect(() => {
+    if (clusteringStatus !== 'refining' || !clusterJobId || !pendingClusterWorkspaceId) {
+      return;
+    }
+
+    let cancelled = false;
+    let attempts = 0;
+
+    const timer = window.setInterval(() => {
+      attempts += 1;
+
+      void (async () => {
+        try {
+          const job = await fetchClusterJobStatus(clusterJobId);
+          if (cancelled) return;
+
+          if (job.status === 'completed' && Array.isArray(job.tree)) {
+            const refined = apiTreeToFolders(
+              job.tree,
+              pendingClusterWorkspaceId,
+              clusterOriginalTabsRef.current,
+            );
+            setRefinedClusterFolders(refined);
+            setClusterPreviewMode('refined');
+            setClusteringStatus('refined-ready');
+            setActiveFolder(null);
+            window.clearInterval(timer);
+            return;
+          }
+
+          if (job.status === 'failed' || job.success === false) {
+            console.warn('[clustering] Stage 9 failed, keeping fast tree:', job.error ?? job.message);
+            setClusteringStatus('preview');
+            window.clearInterval(timer);
+            return;
+          }
+        } catch (err) {
+          console.warn('[clustering] Polling error:', err);
+        }
+
+        if (attempts >= CLUSTER_POLL_MAX_ATTEMPTS && !cancelled) {
+          console.warn('[clustering] Polling timed out after 2 minutes; keeping fast tree.');
+          setClusteringStatus('preview');
+          window.clearInterval(timer);
+        }
+      })();
+    }, CLUSTER_POLL_INTERVAL_MS);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [clusterJobId, clusteringStatus, pendingClusterWorkspaceId]);
+
+  const swapToRefined = useCallback(() => {
+    if (!refinedClusterFolders) return;
+    setClusterPreviewMode('refined');
+    setActiveFolder(null);
+  }, [refinedClusterFolders]);
+
+  const swapToFast = useCallback(() => {
+    if (!fastClusterFolders) return;
+    setClusterPreviewMode('fast');
+    setActiveFolder(null);
+  }, [fastClusterFolders]);
+
+  const commitCluster = useCallback(async () => {
+    if (!user || !pendingClusterWorkspaceId) return;
+
+    const chosenTree =
+      clusterPreviewMode === 'refined' && refinedClusterFolders
+        ? refinedClusterFolders
+        : fastClusterFolders;
+
+    if (!chosenTree) return;
+
+    setClusteringStatus('saving');
+    setClusterError(null);
+
+    try {
+      await commitClusterTree(
+        user,
+        pendingClusterWorkspaceId,
+        chosenTree,
+        clusterSnapshotTabIdsRef.current,
+      );
+      resetClusterState();
+      setActiveFolder(null);
+      await refreshWorkspaces();
+    } catch (error) {
+      console.error('[clustering] commitCluster failed:', error);
+      setClusteringStatus(refinedClusterFolders ? 'refined-ready' : 'preview');
+      setClusterError(
+        error instanceof Error ? error.message : 'Failed to save clustered workspace',
+      );
+    }
+  }, [
+    clusterPreviewMode,
+    fastClusterFolders,
+    pendingClusterWorkspaceId,
+    refinedClusterFolders,
+    refreshWorkspaces,
+    resetClusterState,
+    user,
+  ]);
+
+  // ─── Selection ───────────────────────────────────────────────────────────────
+
+  const selectWorkspace = useCallback(
+    (workspace: Workspace | null) => {
+      if (pendingClusterWorkspaceId && workspace?.id !== pendingClusterWorkspaceId) {
+        resetClusterState();
+        setClusterError(null);
+      }
+      setActiveWorkspace(workspace);
+      setActiveFolder(null);
+    },
+    [pendingClusterWorkspaceId, resetClusterState],
+  );
 
   const selectFolder = useCallback((folder: Folder | null) => {
     setActiveFolder(folder);
@@ -441,47 +665,23 @@ const unsubTab = onTabChange((change) => {
 
   // ─── Workspace CRUD ──────────────────────────────────────────────────────────
 
-  // const createWorkspace = useCallback(
-  //   (name: string, color: string) => {
-  //     if (!user) return;
-  //     void (async () => {
-  //       try {
-  //         await createWorkspaceRow(user, name, color as Workspace['color']);
-  //         await refreshWorkspaces();
-  //       } catch (error) {
-  //         console.error(error);
-  //         setAuthError(error instanceof Error ? error.message : 'Failed to create workspace');
-  //       }
-  //     })();
-  //   },
-  //   [refreshWorkspaces, user],
-  // );
   const createWorkspace = useCallback(
-  (name: string, color: string) => {
-    console.log("Create workspace clicked", name, color);
+    (name: string, color: string) => {
+      if (!user) return;
 
-    if (!user) {
-      console.log("No user");
-      return;
-    }
-
-    void (async () => {
-      try {
-        await createWorkspaceRow(user, name, color as Workspace['color']);
-        console.log("Workspace created");
-        await refreshWorkspaces();
-      } catch (error) {
-        console.error(error);
-        setAuthError(
-          error instanceof Error
-            ? error.message
-            : "Failed to create workspace"
-        );
-      }
-    })();
-  },
-  [refreshWorkspaces, user],
-);
+      void (async () => {
+        try {
+          const newId = await createWorkspaceRow(user, name, color as Workspace['color']);
+          setActiveFolder(null);
+          await refreshWorkspaces(newId);
+        } catch (error) {
+          console.error(error);
+          setAuthError(error instanceof Error ? error.message : 'Failed to create workspace');
+        }
+      })();
+    },
+    [refreshWorkspaces, user],
+  );
 
   const deleteWorkspace = useCallback(
     (workspaceId: string) => {
@@ -515,14 +715,25 @@ const unsubTab = onTabChange((change) => {
     [refreshWorkspaces, user],
   );
 
+  const changeWorkspaceColor = useCallback(
+    (workspaceId: string, color: Workspace['color']) => {
+      setWorkspaces((prev) =>
+        prev.map((ws) => (ws.id === workspaceId ? { ...ws, color } : ws)),
+      );
+      setActiveWorkspace((prev) =>
+        prev && prev.id === workspaceId ? { ...prev, color } : prev,
+      );
+      void saveWorkspaceColor(workspaceId, color);
+    },
+    [],
+  );
+
   // ─── Folder CRUD ─────────────────────────────────────────────────────────────
 
   const createFolder = useCallback(
     (workspaceId: string, name: string, color: string) => {
       if (!user) return;
 
-      // Find the current last folder's position_key so we can insert
-      // after it. Null = workspace has no folders yet.
       const workspace = workspaces.find((w) => w.id === workspaceId);
       const lastFolder = workspace?.folders[workspace.folders.length - 1];
       const lastPositionKey = lastFolder?.positionKey ?? null;
@@ -540,65 +751,66 @@ const unsubTab = onTabChange((change) => {
     [refreshWorkspaces, user, workspaces],
   );
 
-const deleteFolder = useCallback(
-  (_workspaceId: string, folderId: string) => {
-    if (!user) return;
+  const deleteFolder = useCallback(
+    (_workspaceId: string, folderId: string) => {
+      if (!user) return;
 
-    let currentVersion = 0;
-    for (const ws of workspaces) {
-      const folder = ws.folders.find((f) => f.id === folderId);
-      if (folder) {
-        currentVersion = folder.version;
-        break;
+      let currentVersion = 0;
+      for (const ws of workspaces) {
+        const folder = findFolderInTree(ws.folders, folderId);
+        if (folder) {
+          currentVersion = folder.version;
+          break;
+        }
       }
-    }
 
-    void (async () => {
-      try {
-        await deleteFolderRow(user, folderId, currentVersion);
-        await refreshWorkspaces();
-      } catch (error) {
-        console.error(error);
-        setAuthError(error instanceof Error ? error.message : 'Failed to delete folder');
+      void (async () => {
+        try {
+          await deleteFolderRow(user, folderId, currentVersion);
+          await refreshWorkspaces();
+        } catch (error) {
+          console.error(error);
+          setAuthError(error instanceof Error ? error.message : 'Failed to delete folder');
+        }
+      })();
+    },
+    [refreshWorkspaces, user, workspaces],
+  );
+
+  const renameFolder = useCallback(
+    (_workspaceId: string, folderId: string, newName: string) => {
+      if (!user) return;
+
+      let currentVersion = 0;
+      for (const ws of workspaces) {
+        const folder = findFolderInTree(ws.folders, folderId);
+        if (folder) {
+          currentVersion = folder.version;
+          break;
+        }
       }
-    })();
-  },
-  [refreshWorkspaces, user, workspaces],
-);
 
-const renameFolder = useCallback(
-  (_workspaceId: string, folderId: string, newName: string) => {
-    if (!user) return;
+      void (async () => {
+        try {
+          await renameFolderRow(user, folderId, newName, currentVersion);
+          await refreshWorkspaces();
+        } catch (error) {
+          console.error(error);
+          setAuthError(error instanceof Error ? error.message : 'Failed to rename folder');
+        }
+      })();
+    },
+    [refreshWorkspaces, user, workspaces],
+  );
 
-    let currentVersion = 0;
-    for (const ws of workspaces) {
-      const folder = ws.folders.find((f) => f.id === folderId);
-      if (folder) {
-        currentVersion = folder.version;
-        break;
-      }
-    }
-
-    void (async () => {
-      try {
-        await renameFolderRow(user, folderId, newName, currentVersion);
-        await refreshWorkspaces();
-      } catch (error) {
-        console.error(error);
-        setAuthError(error instanceof Error ? error.message : 'Failed to rename folder');
-      }
-    })();
-  },
-  [refreshWorkspaces, user, workspaces],
-);
-  // ─── Tab CRUD ─────────────────────────────────────────────────────────────────
+  // ─── Tab CRUD ────────────────────────────────────────────────────────────────
 
   const addTab = useCallback(
     (workspaceId: string, folderId: string, tab: NewTabInput) => {
       if (!user) return;
 
       const workspace = workspaces.find((w) => w.id === workspaceId);
-      const folder = workspace?.folders.find((f) => f.id === folderId);
+      const folder = workspace ? findFolderInTree(workspace.folders, folderId) : null;
       const lastTab = folder?.tabs[folder.tabs.length - 1];
       const lastPositionKey = lastTab?.positionKey ?? null;
 
@@ -615,38 +827,37 @@ const renameFolder = useCallback(
     [refreshWorkspaces, user, workspaces],
   );
 
+  const removeTab = useCallback(
+    (_workspaceId: string, _folderId: string, tabId: string) => {
+      if (!user) return;
 
-const removeTab = useCallback(
-  (_workspaceId: string, _folderId: string, tabId: string) => {
-    if (!user) return;
-
-    let currentVersion = 0;
-    outer: for (const ws of workspaces) {
-      for (const f of ws.folders) {
-        const tab = f.tabs.find((t) => t.id === tabId);
+      let currentVersion = 0;
+      for (const ws of workspaces) {
+        const tab = findTabInTree(ws.folders, tabId);
         if (tab) {
           currentVersion = tab.version;
-          break outer;
+          break;
         }
       }
-    }
 
-    void (async () => {
-      try {
-        await deleteTabRow(user, tabId, currentVersion);
-        await refreshWorkspaces();
-      } catch (error) {
-        console.error(error);
-        setAuthError(error instanceof Error ? error.message : 'Failed to remove tab');
-      }
-    })();
-  },
-  [refreshWorkspaces, user, workspaces],
-);
+      void (async () => {
+        try {
+          await deleteTabRow(user, tabId, currentVersion);
+          await refreshWorkspaces();
+        } catch (error) {
+          console.error(error);
+          setAuthError(error instanceof Error ? error.message : 'Failed to remove tab');
+        }
+      })();
+    },
+    [refreshWorkspaces, user, workspaces],
+  );
+
   // ─── Misc ────────────────────────────────────────────────────────────────────
 
   const openAllTabs = useCallback((folder: Folder) => {
-    folder.tabs.forEach((tab) => {
+    const allTabs = collectAllTabs([folder]);
+    allTabs.forEach((tab) => {
       window.open(tab.url, '_blank', 'noopener,noreferrer');
     });
   }, []);
@@ -665,14 +876,7 @@ const removeTab = useCallback(
       if (!user) return;
 
       try {
-        // 1. Create the workspace and get its id.
         const workspaceId = await createWorkspaceRow(user, name, color as Workspace['color']);
-
-        // 2. Walk each domain group, inserting one folder + its tabs.
-        //    Sequential inserts for simplicity — a workspace with many
-        //    tabs will be slower to save, but correctness is trivial
-        //    to verify and errors leave a partial workspace the user
-        //    can delete and retry.
         const domainEntries = Object.entries(liveGroupedTabs);
         let lastFolderKey: string | null = null;
 
@@ -707,7 +911,8 @@ const removeTab = useCallback(
           }
         }
 
-        await refreshWorkspaces();
+        setActiveFolder(null);
+        await refreshWorkspaces(workspaceId);
       } catch (error) {
         console.error(error);
         setAuthError(
@@ -717,22 +922,6 @@ const removeTab = useCallback(
     },
     [user, liveGroupedTabs, refreshWorkspaces],
   );
-
-  // ─── Clustering — stubbed until sync.ts lands ────────────────────────────────
-  //
-  // Clustering does bulk delete-then-insert. Without transactional
-  // batching in sync.ts, a partial failure would leave the workspace
-  // in a broken state. Better to build it once we have that layer.
-
-  const clusterNotYet = useCallback(() => {
-    setAuthError(
-      'Clustering will be rebuilt on top of sync.ts. Coming soon.',
-    );
-  }, []);
-
-  const clusterTabsByDomain = useCallback((_workspaceId: string) => clusterNotYet(), [clusterNotYet]);
-  const clusterTabsByTag = useCallback((_workspaceId: string) => clusterNotYet(), [clusterNotYet]);
-  const clusterTabsSmart = useCallback((_workspaceId: string) => clusterNotYet(), [clusterNotYet]);
 
   // ─── Auth ────────────────────────────────────────────────────────────────────
 
@@ -762,14 +951,52 @@ const removeTab = useCallback(
     if (error) throw error;
   }, [client]);
 
-  const currentRole = activeWorkspace ? (myRoles[activeWorkspace.id] ?? null) : null;
-const canEdit = currentRole === 'owner' || currentRole === 'editor';
+  // ─── Derived active workspace (with realtime + preview overlay) ──────────────
+
+  const syncedActiveWorkspace = useMemo(() => {
+    if (!activeWorkspace) return null;
+    return workspaces.find((w) => w.id === activeWorkspace.id) ?? activeWorkspace;
+  }, [activeWorkspace, workspaces]);
+
+  const previewFolders = useMemo(() => {
+    if (!syncedActiveWorkspace || pendingClusterWorkspaceId !== syncedActiveWorkspace.id) {
+      return null;
+    }
+    if (clusterPreviewMode === 'refined' && refinedClusterFolders) {
+      return refinedClusterFolders;
+    }
+    return fastClusterFolders;
+  }, [
+    clusterPreviewMode,
+    fastClusterFolders,
+    pendingClusterWorkspaceId,
+    refinedClusterFolders,
+    syncedActiveWorkspace,
+  ]);
+
+  const displayedActiveWorkspace = useMemo(() => {
+    if (!syncedActiveWorkspace) return null;
+    if (!previewFolders) return syncedActiveWorkspace;
+
+    return {
+      ...syncedActiveWorkspace,
+      folders: previewFolders,
+      folderCount: countFoldersInTree(previewFolders),
+      tabCount: countTabsInTree(previewFolders),
+    };
+  }, [previewFolders, syncedActiveWorkspace]);
+
+  const isClusterPreview = previewFolders !== null;
+  const currentRole = displayedActiveWorkspace
+    ? (myRoles[displayedActiveWorkspace.id] ?? null)
+    : null;
+  const canEdit = !isClusterPreview && (currentRole === 'owner' || currentRole === 'editor');
 
   return (
     <AppContext.Provider
       value={{
         workspaces,
-        activeWorkspace,
+        activeWorkspace: displayedActiveWorkspace,
         activeFolder,
         searchQuery,
         user,
@@ -783,6 +1010,7 @@ const canEdit = currentRole === 'owner' || currentRole === 'editor';
         createWorkspace,
         deleteWorkspace,
         renameWorkspace,
+        changeWorkspaceColor,
         createFolder,
         deleteFolder,
         renameFolder,
@@ -791,9 +1019,6 @@ const canEdit = currentRole === 'owner' || currentRole === 'editor';
         openAllTabs,
         setSearchQuery,
         moveFolderTabs,
-        clusterTabsByDomain,
-        clusterTabsByTag,
-        clusterTabsSmart,
         saveCurrentTabsAsWorkspace,
         refreshLiveTabs,
         signIn,
@@ -803,12 +1028,21 @@ const canEdit = currentRole === 'owner' || currentRole === 'editor';
         myRoles,
         currentRole,
         canEdit,
+        clusteringStatus,
+        clusterPreviewMode,
+        clusterError,
+        isClusterPreview,
+        startCluster,
+        swapToRefined,
+        swapToFast,
+        commitCluster,
+        dismissCluster,
+        clearClusterError,
       }}
     >
       {children}
     </AppContext.Provider>
   );
-
 }
 
 export function useApp() {

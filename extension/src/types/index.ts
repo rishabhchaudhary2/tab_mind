@@ -70,6 +70,7 @@ export type WorkspaceColor =
   | 'blue'
   | 'red'
   | 'orange'
+  | 'yellow'
   | 'green'
   | 'cyan'
   | 'pink';

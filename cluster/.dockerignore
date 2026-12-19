@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+embedding_cache.db
+data/
+.DS_Store

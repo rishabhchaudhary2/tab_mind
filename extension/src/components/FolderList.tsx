@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   ArrowLeft,
   ChevronDown,
@@ -143,15 +143,28 @@ function FolderTreeNode({
   );
 }
 
+function collectAllFolderIds(folders: Folder[]): string[] {
+  const ids: string[] = [];
+  for (const f of folders) {
+    if (f.children.length > 0) {
+      ids.push(f.id);
+      ids.push(...collectAllFolderIds(f.children));
+    }
+  }
+  return ids;
+}
+
 export function FolderList() {
   const {
     activeWorkspace,
     activeFolder,
+    selectWorkspace,
     selectFolder,
     createFolder,
     deleteFolder,
     renameFolder,
     canEdit,
+    isClusterPreview,
   } = useApp();
 
   const [showNewFolder, setShowNewFolder] = useState(false);
@@ -160,6 +173,13 @@ export function FolderList() {
   const [folderToDelete, setFolderToDelete] = useState<Folder | null>(null);
   const [folderToRename, setFolderToRename] = useState<Folder | null>(null);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
+
+  // Auto-expand nested folders when entering clustering preview so the full hierarchy is visible.
+  useEffect(() => {
+    if (isClusterPreview && activeWorkspace) {
+      setExpanded(new Set(collectAllFolderIds(activeWorkspace.folders)));
+    }
+  }, [isClusterPreview, activeWorkspace]);
   const [contextMenu, setContextMenu] = useState<{
     isOpen: boolean;
     position: { x: number; y: number };
@@ -205,7 +225,8 @@ export function FolderList() {
         <div className="p-4 border-b border-dark-border">
           <div className="flex items-center gap-3 mb-1">
             <button
-              onClick={() => selectFolder(null)}
+              onClick={() => selectWorkspace(null)}
+              title="Close workspace panel"
               className="p-1.5 hover:bg-dark-hover rounded-lg transition-colors text-gray-400 hover:text-gray-200"
             >
               <ArrowLeft className="w-4 h-4" />
@@ -214,9 +235,10 @@ export function FolderList() {
             {canEdit && (
               <button
                 onClick={() => setShowNewFolder(true)}
+                title="New Folder"
                 className="p-1.5 hover:bg-dark-hover rounded-lg transition-colors text-gray-400 hover:text-gray-200"
               >
-                <Pencil className="w-3.5 h-3.5" />
+                <Plus className="w-4 h-4" />
               </button>
             )}
           </div>

@@ -6,3 +6,4 @@ pydantic
 sentence-transformers
 igraph
 leidenalg
+google-genai

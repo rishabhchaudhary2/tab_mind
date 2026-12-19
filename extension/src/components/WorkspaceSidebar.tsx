@@ -1,25 +1,38 @@
-import { useState } from 'react';
+import { useState, type JSX } from 'react';
 import {
   Bookmark,
   ChevronDown,
   ChevronRight,
-  Clock,
   MoreHorizontal,
+  Palette,
   Pencil,
   Plus,
-  Search,
-  Settings,
+  RefreshCw,
   Sparkles,
   Trash2,
+  UserPlus,
+  Users,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
-import type { Workspace } from '../types';
-import { ClusterModal } from './ClusterModal';
+import type { Workspace, WorkspaceColor } from '../types/index';
 import { ContextMenu } from './ContextMenu';
 import { DeleteConfirmModal } from './DeleteConfirmModal';
+import { Modal } from './Modal';
 import { NewWorkspaceModal } from './NewWorkspaceModal';
 import { RenameModal } from './RenameModal';
+import { InviteModal } from './InviteModal';
+import { RedeemInviteModal } from './RedeemInviteModal';
 
+const WORKSPACE_COLOR_OPTIONS: Array<{ name: string; value: WorkspaceColor; dot: string }> = [
+  { name: 'Purple', value: 'purple', dot: 'bg-purple-500' },
+  { name: 'Blue', value: 'blue', dot: 'bg-blue-500' },
+  { name: 'Red', value: 'red', dot: 'bg-red-500' },
+  { name: 'Orange', value: 'orange', dot: 'bg-orange-500' },
+  { name: 'Yellow', value: 'yellow', dot: 'bg-yellow-500' },
+  { name: 'Green', value: 'green', dot: 'bg-green-500' },
+  { name: 'Cyan', value: 'cyan', dot: 'bg-cyan-500' },
+  { name: 'Pink', value: 'pink', dot: 'bg-pink-500' },
+];
 export function WorkspaceSidebar() {
   const {
     workspaces,
@@ -28,21 +41,28 @@ export function WorkspaceSidebar() {
     createWorkspace,
     deleteWorkspace,
     renameWorkspace,
-    clusterTabsByDomain,
-    clusterTabsByTag,
-    clusterTabsSmart,
+    changeWorkspaceColor,
+    refreshWorkspaces,
+    startCluster,
+    clusteringStatus,
     saveCurrentTabsAsWorkspace,
     refreshLiveTabs,
+    myRoles,
+    canEdit,
   } = useApp();
+
+  const [showInvite, setShowInvite] = useState(false);
+  const [workspaceToInvite, setWorkspaceToInvite] = useState<Workspace | null>(null);
 
   const [quickActionsExpanded, setQuickActionsExpanded] = useState(true);
   const [showNewWorkspace, setShowNewWorkspace] = useState(false);
   const [showSaveLiveTabs, setShowSaveLiveTabs] = useState(false);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [showRename, setShowRename] = useState(false);
-  const [showCluster, setShowCluster] = useState(false);
   const [workspaceToDelete, setWorkspaceToDelete] = useState<Workspace | null>(null);
   const [workspaceToRename, setWorkspaceToRename] = useState<Workspace | null>(null);
+  const [workspaceToRecolor, setWorkspaceToRecolor] = useState<Workspace | null>(null);
+  const [showRedeem, setShowRedeem] = useState(false);
   const [contextMenu, setContextMenu] = useState<{
     isOpen: boolean;
     position: { x: number; y: number };
@@ -71,6 +91,10 @@ export function WorkspaceSidebar() {
         bg: isActive ? 'bg-orange-500/10 border-orange-500/30' : 'hover:bg-dark-hover',
         dot: 'bg-orange-500',
       },
+      yellow: {
+        bg: isActive ? 'bg-yellow-500/10 border-yellow-500/30' : 'hover:bg-dark-hover',
+        dot: 'bg-yellow-500',
+      },
       red: {
         bg: isActive ? 'bg-red-500/10 border-red-500/30' : 'hover:bg-dark-hover',
         dot: 'bg-red-500',
@@ -85,16 +109,17 @@ export function WorkspaceSidebar() {
 
   const quickActions = [
     { id: 'save', label: 'Save Current Tabs', icon: Bookmark },
-    { id: 'open', label: 'Open Last Workspace', icon: Clock },
-    { id: 'search', label: 'Search All Tabs', icon: Search },
-    { id: 'settings', label: 'Settings', icon: Settings },
+    { id: 'redeem', label: 'Join Workspace', icon: Users },
+    { id: 'refresh', label: 'Refresh Live Tabs', icon: RefreshCw },
   ];
 
   const handleQuickAction = (actionId: string) => {
     if (actionId === 'save') {
       setShowSaveLiveTabs(true);
-    } else if (actionId === 'open') {
+    } else if (actionId === 'refresh') {
       refreshLiveTabs();
+    } else if (actionId === 'redeem') {
+      setShowRedeem(true);
     }
   };
 
@@ -120,33 +145,67 @@ export function WorkspaceSidebar() {
 
   const handleCluster = () => {
     if (activeWorkspace) {
-      setShowCluster(true);
+      void startCluster(activeWorkspace.id);
     }
   };
 
   const contextMenuOptions = contextMenu.workspace
-    ? [
-        {
+  ? (() => {
+      const role = myRoles[contextMenu.workspace.id];
+      const isOwner = role === 'owner';
+      const isEditor = role === 'editor';
+
+      const options: Array<{
+        label: string;
+        icon: JSX.Element;
+        onClick: () => void;
+        danger?: boolean;
+      }> = [];
+
+      options.push({
+        label: 'Change Color',
+        icon: <Palette className="w-3.5 h-3.5" />,
+        onClick: () => setWorkspaceToRecolor(contextMenu.workspace!),
+      });
+
+      if (isOwner || isEditor) {
+        options.push({
           label: 'Rename',
           icon: <Pencil className="w-3.5 h-3.5" />,
           onClick: () => handleRenameClick(contextMenu.workspace!),
-        },
-        {
+        });
+        options.push({
           label: 'Cluster Tabs',
           icon: <Sparkles className="w-3.5 h-3.5" />,
           onClick: () => {
-            selectWorkspace(contextMenu.workspace!);
-            setShowCluster(true);
+            const target = contextMenu.workspace!;
+            selectWorkspace(target);
+            void startCluster(target.id);
           },
-        },
-        {
+        });
+      }
+
+      if (isOwner) {
+        options.push({
+          label: 'Invite People',
+          icon: <UserPlus className="w-3.5 h-3.5" />,
+          onClick: () => {
+            setWorkspaceToInvite(contextMenu.workspace!);
+            setShowInvite(true);
+          },
+        });
+
+        options.push({
           label: 'Delete',
           icon: <Trash2 className="w-3.5 h-3.5" />,
           onClick: () => handleDeleteClick(contextMenu.workspace!),
           danger: true,
-        },
-      ]
-    : [];
+        });
+      }
+
+      return options;
+    })()
+  : [];
 
   return (
     <>
@@ -245,14 +304,22 @@ export function WorkspaceSidebar() {
           )}
         </div>
 
+        <RedeemInviteModal
+          isOpen={showRedeem}
+          onClose={() => setShowRedeem(false)}
+          onAccepted={async () => {
+            await refreshWorkspaces();
+          }}
+        />
+
         <div className="p-3 border-t border-dark-border space-y-2">
           <button
             onClick={handleCluster}
-            disabled={!activeWorkspace}
+            disabled={!activeWorkspace || !canEdit || clusteringStatus !== 'idle'}
             className="w-full py-2 px-3 rounded-lg bg-green-500/10 text-green-400 text-sm font-medium hover:bg-green-500/20 transition-all flex items-center justify-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed"
           >
             <Sparkles className="w-4 h-4" />
-            Cluster Tabs
+            {clusteringStatus === 'clustering' ? 'Clustering...' : 'Cluster Tabs'}
           </button>
           <button
             onClick={() => setShowNewWorkspace(true)}
@@ -294,35 +361,62 @@ export function WorkspaceSidebar() {
         title="Rename Workspace"
       />
 
-      <ClusterModal
-        isOpen={showCluster}
-        onClose={() => setShowCluster(false)}
-        onClusterByDomain={() => {
-          if (activeWorkspace) {
-            clusterTabsByDomain(activeWorkspace.id);
-          }
-        }}
-        onClusterByTag={() => {
-          if (activeWorkspace) {
-            clusterTabsByTag(activeWorkspace.id);
-          }
-        }}
-        onClusterSmart={() => {
-          if (activeWorkspace) {
-            clusterTabsSmart(activeWorkspace.id);
-          }
-        }}
-      />
+        {workspaceToInvite && (
+          <InviteModal
+            isOpen={showInvite}
+            onClose={() => {
+              setShowInvite(false);
+              setWorkspaceToInvite(null);
+            }}
+            workspaceId={workspaceToInvite.id}
+            workspaceName={workspaceToInvite.name}
+          />
+        )}
+
+
+
 
       <NewWorkspaceModal
         isOpen={showSaveLiveTabs}
         onClose={() => setShowSaveLiveTabs(false)}
+        title="Save Current Tabs as Workspace"
+        submitLabel="Save Workspace"
         onCreate={(name, color) => {
           void saveCurrentTabsAsWorkspace(name, color).then(() => {
             setShowSaveLiveTabs(false);
           });
         }}
       />
+
+      <Modal
+        isOpen={workspaceToRecolor !== null}
+        onClose={() => setWorkspaceToRecolor(null)}
+        title={`Change Color — ${workspaceToRecolor?.name ?? ''}`}
+      >
+        <div className="flex flex-wrap gap-3 py-2">
+          {WORKSPACE_COLOR_OPTIONS.map((opt) => {
+            const isSelected = workspaceToRecolor?.color === opt.value;
+            return (
+              <button
+                key={opt.value}
+                type="button"
+                title={opt.name}
+                onClick={() => {
+                  if (workspaceToRecolor) {
+                    changeWorkspaceColor(workspaceToRecolor.id, opt.value);
+                    setWorkspaceToRecolor(null);
+                  }
+                }}
+                className={`w-9 h-9 rounded-full ${opt.dot} transition-transform ${
+                  isSelected
+                    ? 'ring-2 ring-white ring-offset-2 ring-offset-dark-card scale-110'
+                    : 'hover:scale-105'
+                }`}
+              />
+            );
+          })}
+        </div>
+      </Modal>
 
       <ContextMenu
         isOpen={contextMenu.isOpen}

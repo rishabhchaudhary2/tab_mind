@@ -1,22 +1,38 @@
 import { useState } from 'react';
 import {
-  ArrowRight,
   Bookmark,
   ChevronsRight,
   ExternalLink,
+  Folder as FolderIcon,
   GripVertical,
-  MoreHorizontal,
   Play,
   Trash2,
   X,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
-import type { Tab } from '../types';
+import type { Folder, Tab } from '../types/index';
 import { ContextMenu } from './ContextMenu';
 import { DeleteConfirmModal } from './DeleteConfirmModal';
 
+function collectFolderTabs(folder: Folder): Tab[] {
+  const result: Tab[] = [...folder.tabs];
+  for (const child of folder.children) {
+    result.push(...collectFolderTabs(child));
+  }
+  return result;
+}
+
 export function TabList() {
-  const { activeWorkspace, activeFolder, searchQuery, removeTab, openAllTabs, deleteFolder, selectFolder } = useApp();
+  const {
+    activeWorkspace,
+    activeFolder,
+    searchQuery,
+    removeTab,
+    openAllTabs,
+    deleteFolder,
+    selectFolder,
+    canEdit,
+  } = useApp();
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [tabToDelete, setTabToDelete] = useState<Tab | null>(null);
   const [contextMenu, setContextMenu] = useState<{
@@ -24,17 +40,6 @@ export function TabList() {
     position: { x: number; y: number };
     tab: Tab | null;
   }>({ isOpen: false, position: { x: 0, y: 0 }, tab: null });
-
-  const tagColors: Record<string, { bg: string; text: string }> = {
-    purple: { bg: 'bg-badge-purple-bg', text: 'text-badge-purple-text' },
-    blue: { bg: 'bg-badge-blue-bg', text: 'text-badge-blue-text' },
-    red: { bg: 'bg-badge-red-bg', text: 'text-badge-red-text' },
-    orange: { bg: 'bg-badge-orange-bg', text: 'text-badge-orange-text' },
-    yellow: { bg: 'bg-badge-yellow-bg', text: 'text-badge-yellow-text' },
-    green: { bg: 'bg-badge-green-bg', text: 'text-badge-green-text' },
-    cyan: { bg: 'bg-badge-cyan-bg', text: 'text-badge-cyan-text' },
-    pink: { bg: 'bg-badge-pink-bg', text: 'text-badge-pink-text' },
-  };
 
   const folderIconColors: Record<string, { bg: string; text: string }> = {
     purple: { bg: 'bg-purple-500/20', text: 'text-purple-400' },
@@ -47,25 +52,12 @@ export function TabList() {
     pink: { bg: 'bg-pink-500/20', text: 'text-pink-400' },
   };
 
-  const folderMarker: Record<string, string> = {
-    LeetCode: 'LC',
-    YouTube: 'YT',
-    Codeforces: 'CF',
-    'C++/STL': 'C++',
-    System: 'SD',
-    Papers: 'P',
-    Courses: 'C',
-    Kubernetes: 'K8',
-    Docker: 'DK',
-    CS50: '50',
-  };
-
   if (!activeWorkspace || !activeFolder) {
     return (
       <main className="flex-1 bg-dark-bg flex items-center justify-center">
         <div className="text-center">
-          <div className="w-16 h-16 rounded-2xl bg-dark-card mx-auto mb-4 flex items-center justify-center text-gray-400 text-xl">
-            F
+          <div className="w-16 h-16 rounded-2xl bg-dark-card mx-auto mb-4 flex items-center justify-center text-gray-400">
+            <FolderIcon className="w-7 h-7" />
           </div>
           <h3 className="text-lg font-medium text-gray-300 mb-2">Select a folder</h3>
           <p className="text-sm text-gray-500">Choose a folder from the middle column to view its tabs</p>
@@ -75,8 +67,9 @@ export function TabList() {
   }
 
   const iconColors = folderIconColors[activeFolder.color] || folderIconColors.purple;
+  const allFolderTabs = collectFolderTabs(activeFolder);
   const normalizedSearch = searchQuery.trim().toLowerCase();
-  const visibleTabs = activeFolder.tabs.filter((tab) => {
+  const visibleTabs = allFolderTabs.filter((tab) => {
     if (!normalizedSearch) {
       return true;
     }
@@ -84,8 +77,7 @@ export function TabList() {
     return (
       tab.title.toLowerCase().includes(normalizedSearch) ||
       tab.url.toLowerCase().includes(normalizedSearch) ||
-      tab.domain.toLowerCase().includes(normalizedSearch) ||
-      tab.sourceTag.toLowerCase().includes(normalizedSearch)
+      tab.domain.toLowerCase().includes(normalizedSearch)
     );
   });
 
@@ -101,14 +93,6 @@ export function TabList() {
 
   const handleOpenAll = () => {
     openAllTabs(activeFolder);
-  };
-
-  const handleSaveTabs = () => {
-    // Placeholder for save-tab workflow.
-  };
-
-  const handleMoveTo = () => {
-    // Placeholder for move-tab workflow.
   };
 
   const handleContextMenu = (e: React.MouseEvent, tab: Tab) => {
@@ -128,8 +112,8 @@ export function TabList() {
 
   return (
     <>
-      <main className="flex-1 bg-dark-bg flex flex-col min-w-0">
-        <div className="p-4 border-b border-dark-border">
+      <main className="flex-1 bg-dark-bg flex flex-col min-w-0 min-h-0 overflow-hidden">
+        <div className="p-4 border-b border-dark-border flex-shrink-0">
           <div className="flex items-center gap-1.5 text-xs text-gray-500 mb-3">
             <span>{activeWorkspace.name}</span>
             <ChevronsRight className="w-3 h-3" />
@@ -138,29 +122,16 @@ export function TabList() {
 
           <div className="flex items-center justify-between gap-3">
             <div className="flex items-center gap-3 min-w-0">
-              <div className={`w-12 h-12 rounded-xl ${iconColors.bg} flex items-center justify-center`}>
-                <span className="text-sm font-semibold text-gray-100">
-                  {folderMarker[activeFolder.name] ||
-                    activeFolder.name
-                      .replace(/[^a-zA-Z0-9]/g, '')
-                      .slice(0, 2)
-                      .toUpperCase() ||
-                    'FD'}
-                </span>
+              <div className={`w-12 h-12 rounded-xl ${iconColors.bg} flex items-center justify-center flex-shrink-0`}>
+                <FolderIcon className={`w-6 h-6 ${iconColors.text}`} />
               </div>
               <div className="min-w-0">
                 <div className="flex items-center gap-2">
                   <h2 className="text-lg font-semibold text-white truncate">{activeFolder.name}</h2>
-                  <button
-                    onClick={() => handleOpenTab(activeFolder.tabs[0]?.url || '#')}
-                    disabled={activeFolder.tabs.length === 0}
-                    className="p-1 hover:bg-dark-hover rounded transition-colors text-gray-400 hover:text-gray-200 disabled:opacity-50 disabled:cursor-not-allowed"
-                  >
-                    <ExternalLink className="w-3.5 h-3.5" />
-                  </button>
                 </div>
                 <p className="text-xs text-gray-500">
-                  {visibleTabs.length} of {activeFolder.tabs.length} tabs
+                  {visibleTabs.length} of {allFolderTabs.length} tabs
+                  {activeFolder.children.length > 0 ? ' (including subfolders)' : ''}
                 </p>
               </div>
             </div>
@@ -174,9 +145,6 @@ export function TabList() {
                 <Play className="w-3.5 h-3.5" />
                 Open All
               </button>
-              <button className="p-2 hover:bg-dark-hover rounded-lg transition-colors text-gray-400 hover:text-gray-200">
-                <MoreHorizontal className="w-4 h-4" />
-              </button>
             </div>
           </div>
         </div>
@@ -189,10 +157,10 @@ export function TabList() {
                   <Bookmark className="w-6 h-6 text-gray-500" />
                 </div>
                 <p className="text-sm text-gray-400 mb-1">
-                  {activeFolder.tabs.length === 0 ? 'No tabs in this folder' : 'No matching tabs'}
+                  {allFolderTabs.length === 0 ? 'No tabs in this folder' : 'No matching tabs'}
                 </p>
                 <p className="text-xs text-gray-500">
-                  {activeFolder.tabs.length === 0 ? 'Save tabs to organize them here' : 'Try another search query'}
+                  {allFolderTabs.length === 0 ? 'Save tabs to organize them here' : 'Try another search query'}
                 </p>
               </div>
             </div>
@@ -200,14 +168,15 @@ export function TabList() {
             <div className="px-4 space-y-1">
               {visibleTabs.map((tab) => {
                 const faviconColor = getFaviconColor(tab.domain);
-                const tagStyle = tagColors[tab.sourceColor] || tagColors.purple;
 
                 return (
                   <div
                     key={tab.id}
                     className="group px-3 py-2.5 rounded-lg flex items-center gap-3 hover:bg-dark-card transition-colors cursor-pointer"
                     onClick={() => handleOpenTab(tab.url)}
-                    onContextMenu={(e) => handleContextMenu(e, tab)}
+                    onContextMenu={(e) => {
+                      if (canEdit) handleContextMenu(e, tab);
+                    }}
                   >
                     <div
                       className={`w-9 h-9 rounded-full flex-shrink-0 flex items-center justify-center text-sm font-medium overflow-hidden ${
@@ -236,16 +205,14 @@ export function TabList() {
                       <div className="flex items-center gap-2">
                         <h3 className="text-sm font-medium text-gray-200 truncate">{tab.title}</h3>
                       </div>
-                      <div className="flex items-center gap-2 mt-1">
+                      <div className="flex items-center gap-2 mt-0.5">
                         <span className="text-xs text-gray-500 truncate">{tab.domain}</span>
-                        <span className={`text-xs px-2 py-0.5 rounded-full ${tagStyle.bg} ${tagStyle.text}`}>
-                          {tab.sourceTag}
-                        </span>
                       </div>
                     </div>
 
-                    <GripVertical className="w-4 h-4 text-gray-600 opacity-0 group-hover:opacity-100 transition-opacity cursor-grab" />
-
+                    {canEdit && (
+                      <GripVertical className="w-4 h-4 text-gray-600 opacity-0 group-hover:opacity-100 transition-opacity cursor-grab" />
+                    )}
                     <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
                       <button
                         onClick={(e) => {
@@ -256,15 +223,17 @@ export function TabList() {
                       >
                         <ExternalLink className="w-3.5 h-3.5" />
                       </button>
-                      <button
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleDeleteTab(tab);
-                        }}
-                        className="p-1.5 hover:bg-dark-hover rounded transition-colors text-gray-400 hover:text-red-400"
-                      >
-                        <X className="w-3.5 h-3.5" />
-                      </button>
+                      {canEdit && (
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleDeleteTab(tab);
+                          }}
+                          className="p-1.5 hover:bg-dark-hover rounded transition-colors text-gray-400 hover:text-red-400"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      )}
                     </div>
                   </div>
                 );
@@ -273,10 +242,10 @@ export function TabList() {
           )}
         </div>
 
-        <div className="p-4 border-t border-dark-border bg-dark-card">
+        <div className="p-4 border-t border-dark-border bg-dark-card flex-shrink-0">
           <div className="flex items-center justify-between gap-3 flex-wrap">
             <span className="text-sm text-gray-400">
-              {visibleTabs.length} visible of {activeFolder.tabs.length} tabs
+              {visibleTabs.length} visible of {allFolderTabs.length} tabs
             </span>
             <div className="flex items-center gap-2 flex-wrap">
               <button
@@ -287,28 +256,15 @@ export function TabList() {
                 <Play className="w-3.5 h-3.5" />
                 Open All
               </button>
-              <button
-                onClick={handleSaveTabs}
-                className="px-3 py-1.5 rounded-lg bg-primary/10 text-primary text-sm font-medium hover:bg-primary/20 transition-colors flex items-center gap-1.5"
-              >
-                <Bookmark className="w-3.5 h-3.5" />
-                Save Tabs
-              </button>
-              <button
-                onClick={handleMoveTo}
-                disabled={visibleTabs.length === 0}
-                className="px-3 py-1.5 rounded-lg bg-blue-500/10 text-blue-400 text-sm font-medium hover:bg-blue-500/20 transition-colors flex items-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed"
-              >
-                <ArrowRight className="w-3.5 h-3.5" />
-                Move To...
-              </button>
-              <button
-                onClick={() => setShowDeleteConfirm(true)}
-                className="px-3 py-1.5 rounded-lg bg-red-500/10 text-red-400 text-sm font-medium hover:bg-red-500/20 transition-colors flex items-center gap-1.5"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-                Delete Folder
-              </button>
+              {canEdit && (
+                <button
+                  onClick={() => setShowDeleteConfirm(true)}
+                  className="px-3 py-1.5 rounded-lg bg-red-500/10 text-red-400 text-sm font-medium hover:bg-red-500/20 transition-colors flex items-center gap-1.5"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  Delete Folder
+                </button>
+              )}
             </div>
           </div>
         </div>
@@ -322,7 +278,7 @@ export function TabList() {
         }}
         onConfirm={() => {
           if (tabToDelete) {
-            removeTab(activeWorkspace.id, activeFolder.id, tabToDelete.id);
+            removeTab(activeWorkspace.id, tabToDelete.folderId, tabToDelete.id);
           } else if (activeFolder) {
             deleteFolder(activeWorkspace.id, activeFolder.id);
             selectFolder(null);
@@ -332,7 +288,7 @@ export function TabList() {
         message={
           tabToDelete
             ? `Are you sure you want to remove "${tabToDelete.title}" from this folder?`
-            : `Are you sure you want to delete "${activeFolder?.name}"? All ${activeFolder?.tabs.length || 0} tabs will be permanently removed.`
+            : `Are you sure you want to delete "${activeFolder?.name}"? All ${allFolderTabs.length} tabs will be permanently removed.`
         }
       />
 

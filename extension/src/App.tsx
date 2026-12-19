@@ -1,4 +1,5 @@
 import { AuthScreen } from './components/AuthScreen';
+import { ClusterPreviewBanner } from './components/ClusterPreviewBanner';
 import { FolderList } from './components/FolderList';
 import { LiveTabsPanel } from './components/LiveTabsPanel';
 import { TabList } from './components/TabList';
@@ -7,9 +8,12 @@ import { WorkspaceSidebar } from './components/WorkspaceSidebar';
 import { AppProvider } from './context/AppContext';
 import { useApp } from './context/AppContext';
 import { isSupabaseConfigured } from './services/supabase/client';
+// import { useEffect } from "react";
+
 
 function AppLayout() {
   const { authLoading, dataLoading, user, signOut, activeWorkspace, activeFolder } = useApp();
+
 
   if (!isSupabaseConfigured) {
     return (
@@ -45,8 +49,8 @@ function AppLayout() {
     <div className="h-screen bg-dark-bg text-foreground flex overflow-hidden min-w-[980px]">
       <WorkspaceSidebar />
       {showFolderList && <FolderList />}
-      <section className="flex-1 min-w-0 flex flex-col">
-        <div className="h-10 px-4 border-b border-dark-border bg-dark-card flex items-center justify-between">
+      <section className="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden">
+        <div className="h-10 px-4 border-b border-dark-border bg-dark-card flex items-center justify-between flex-shrink-0">
           <span className="text-xs text-gray-400">{user.email}</span>
           <div className="flex items-center gap-3">
             {dataLoading && <span className="text-xs text-gray-500">Syncing...</span>}
@@ -58,6 +62,7 @@ function AppLayout() {
             </button>
           </div>
         </div>
+        <ClusterPreviewBanner />
         <TopBar />
         {showLiveTabs ? <LiveTabsPanel /> : <TabList />}
       </section>

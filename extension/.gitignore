@@ -1,0 +1,42 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+dist-ssr/
+*.local
+
+# Environment variables
+.env
+.env.*
+!.env.example
+
+# Logs
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# TypeScript, Vite & ESLint caches
+*.tsbuildinfo
+.vite/
+.eslintcache
+
+# Backup files
+*.backup
+*.bak
+
+# Browser extension packaging artifacts
+*.crx
+*.pem
+*.zip
+web-ext-artifacts/
+
+# OS & Editor files
+.DS_Store
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.sw?

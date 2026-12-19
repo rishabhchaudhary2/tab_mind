@@ -25,7 +25,7 @@ TabMind combines three systems into a single side-panel / fullscreen Chrome exte
 | Guide | What's Inside |
 |---|---|
 | **[Main README](./README.md)** *(this file)* | Problem, solution, tech stack, setup, and local run commands |
-| **[AI 9-Stage Clustering Pipeline](./cluster/ReadMe.md)** | Deep dive into all 9 stages, SQLite embedding cache, API contracts, and Docker deployment |
+| **[AI 9-Stage Clustering Pipeline](./cluster/ReadMe.md)** | Deep dive into all 9 stages, SQLite embedding cache, API contracts, and local setup |
 | **[Collaboration & LRU Architecture](./docs/COLLABORATION.md)** | Normalized Postgres schema, Supabase Realtime, RLS, OCC, fractional indexing, invite RPC, and LRU memory manager |
 
 ---
@@ -50,7 +50,6 @@ tab_mind/
 │   └── COLLABORATION.md      # Collaboration, RLS, OCC & LRU deep dive
 ├── cluster/                  # FastAPI 9-stage AI clustering service
 │   ├── ReadMe.md             # AI pipeline deep dive & API reference
-│   ├── Dockerfile            # Production container (HF Spaces / Cloud Run / Railway)
 │   ├── requirements.txt
 │   ├── app/                  # FastAPI routes (main.py) & async job store (jobs.py)
 │   └── pipeline/             # 9-stage clustering pipeline & SQLite embedding cache
@@ -137,10 +136,3 @@ npm run build
 4. Pin **TabMind** from the Extensions toolbar and click its icon to open the side panel (or click **Fullscreen** inside the app).
 
 > Whenever you edit code in `extension/`, re-run `npm run build` and click **Reload (↻)** on TabMind in `chrome://extensions`.
-
----
-
-## Deployment Overview
-
-1. **FastAPI Backend (`cluster/`):** Deploy using the included `cluster/Dockerfile` to **Hugging Face Spaces (Docker, 16 GB free RAM)**, **Google Cloud Run**, or **Railway** with `GEMINI_API_KEY` set as an environment secret. Keep `--workers 1` so in-memory Stage 9 job polling stays consistent. See [`cluster/ReadMe.md`](./cluster/ReadMe.md) for exact commands.
-2. **Chrome Extension (`extension/`):** Set `VITE_CLUSTER_API_URL` in `extension/.env` to your deployed backend URL, run `npm run build`, and zip `extension/dist` for the Chrome Web Store or direct distribution.
